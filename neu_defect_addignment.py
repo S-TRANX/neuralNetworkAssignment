@@ -498,3 +498,489 @@ def estimate_optimizer_memory_bytes(model: nn.Module, optimizer_name: str) -> in
 
 def bytes_to_megabytes(num_bytes: int) -> float:
     return num_bytes / (1024 ** 2)
+def summarize_dataset(bundle: DatasetBundle) -> Dict[str, object]:
+    return {
+        "train_counts": bundle.train_counts,
+        "val_counts": bundle.val_counts,
+        "test_counts": bundle.test_counts,
+        "class_short_names": {name: CLASS_SHORT_NAMES[name] for name in bundle.class_names},
+        "image_shape_after_transform": [1, 200, 200],
+        "original_image_dimensions": list(bundle.original_image_dimensions),
+        "loader_api": "torchvision.datasets.ImageFolder",
+        "normalize_api": "torchvision.transforms.Normalize",
+    }
+
+
+def run_part0(output_dir: Path, batch_size: int, seed: int) -> Dict[str, object]:
+    set_seed(seed)
+    device = get_device()
+    bundle = load_datasets(augment_train=False, seed=seed)
+    loaders = make_dataloaders(bundle, batch_size=batch_size)
+
+    relu_model = TwoLayerNet(activation="relu")
+    sigmoid_model = TwoLayerNet(activation="sigmoid")
+
+    relu_history = train_model(relu_model, loaders, epochs=20, optimizer=SGD(relu_model.parameters(), lr=0.01), device=device)
+    sigmoid_history = train_model(sigmoid_model, loaders, epochs=20, optimizer=SGD(sigmoid_model.parameters(), lr=0.01), device=device)
+
+    plot_curves(
+        {"ReLU": relu_history, "Sigmoid": sigmoid_history},
+        metric_key="train_loss",
+        output_path=output_dir / "part0_activation_loss.png",
+        title="Part 0: ReLU vs Sigmoid Training Loss",
+        ylabel="Loss",
+    )
+
+    optimizer_histories = {}
+    optimizer_builders = {
+        "SGD": lambda m: SGD(m.parameters(), lr=0.01),
+        "SGD+Momentum": lambda m: SGD(m.parameters(), lr=0.01, momentum=0.9),
+        "Adam": lambda m: Adam(m.parameters(), lr=0.001),
+    }
+    optimizer_memory = {}
+    for name, builder in optimizer_builders.items():
+        model = TwoLayerNet(activation="relu")
+        history = train_model(model, loaders, epochs=20, optimizer=builder(model), device=device)
+        optimizer_histories[name] = history
+        if name == "SGD":
+            optimizer_memory[name] = bytes_to_megabytes(estimate_optimizer_memory_bytes(model, "sgd"))
+        elif name == "SGD+Momentum":
+            optimizer_memory[name] = bytes_to_megabytes(estimate_optimizer_memory_bytes(model, "sgd_momentum"))
+        else:
+            optimizer_memory[name] = bytes_to_megabytes(estimate_optimizer_memory_bytes(model, "adam"))
+
+    plot_curves(
+        optimizer_histories,
+        metric_key="train_loss",
+        output_path=output_dir / "part0_optimizer_loss.png",
+        title="Part 0: Optimizer Comparison",
+        ylabel="Loss",
+    )
+
+    baseline_model = TwoLayerNet(activation="relu")
+    batchnorm_model = TwoLayerNet(activation="relu", stability="batchnorm")
+    dropout_model = TwoLayerNet(activation="relu", stability="dropout")
+    baseline_history = train_model(baseline_model, loaders, epochs=20, optimizer=Adam(baseline_model.parameters(), lr=0.001), device=device)
+    batchnorm_history = train_model(batchnorm_model, loaders, epochs=20, optimizer=Adam(batchnorm_model.parameters(), lr=0.001), device=device)
+    dropout_history = train_model(dropout_model, loaders, epochs=20, optimizer=Adam(dropout_model.parameters(), lr=0.001), device=device)
+
+    plot_curves(
+        {
+            "Baseline": baseline_history,
+            "BatchNorm1d": batchnorm_history,
+            "Dropout(0.3)": dropout_history,
+        },
+        metric_key="val_loss",
+        output_path=output_dir / "part0_stability_val_loss.png",
+        title="Part 0: Stability Technique Comparison",
+        ylabel="Validation Loss",
+    )
+
+    results = {
+        "dataset_summary": summarize_dataset(bundle),
+        "activation_histories": {"relu": relu_history, "sigmoid": sigmoid_history},
+        "optimizer_histories": optimizer_histories,
+        "optimizer_memory_mb": optimizer_memory,
+        "stability_histories": {
+            "baseline": baseline_history,
+            "batchnorm": batchnorm_history,
+            "dropout": dropout_history,
+        },
+        "theory_answers": {
+            "cross_entropy_vs_mse": (
+                "CrossEntropyLoss is preferred because it operates directly on logits for mutually exclusive classes, "
+                "produces stronger gradients when the wrong class is predicted confidently, and matches categorical "
+                "defect classification better than treating the labels as regression targets with MSELoss."
+            ),
+            "activation_observation": (
+                "Sigmoid usually converges more slowly than ReLU because activations can saturate and shrink the "
+                "gradient flowing through the hidden layer."
+            ),
+            "stability_observation": (
+                "BatchNorm1d stabilizes hidden activation statistics and often improves optimization, while Dropout "
+                "injects noise during training to reduce co-adaptation and overfitting."
+            ),
+        },
+    }
+    save_json(results, output_dir / "part0_results.json")
+    return results
+
+
+def make_cnn_model(use_batchnorm: bool = False, dropout: float = 0.0) -> DefectCNN:
+    return DefectCNN(num_classes=6, use_batchnorm=use_batchnorm, dropout=dropout)
+
+
+def evaluate_model(
+    model: nn.Module,
+    loaders: Dict[str, DataLoader],
+    class_names: Sequence[str],
+    device: torch.device,
+) -> Dict[str, object]:
+    y_true, y_pred, paths = predict(model, loaders["test"], device)
+    cm = confusion_matrix(y_true, y_pred, len(class_names))
+    report = classification_report_from_confusion(cm, class_names)
+    lowest_f1_class = min(report.items(), key=lambda item: item[1]["f1"])[0]
+
+    misclassified_examples = []
+    crazing_patch_examples = []
+    for true_idx, pred_idx, path in zip(y_true, y_pred, paths):
+        if true_idx == pred_idx:
+            continue
+        record = {
+            "path": path,
+            "true": class_names[int(true_idx)],
+            "pred": class_names[int(pred_idx)],
+        }
+        misclassified_examples.append(record)
+        confusing_pair = {record["true"], record["pred"]}
+        if confusing_pair == {"crazing", "patches"} and len(crazing_patch_examples) < 6:
+            crazing_patch_examples.append(record)
+
+    return {
+        "confusion_matrix": cm.tolist(),
+        "classification_report": report,
+        "lowest_f1_class": lowest_f1_class,
+        "misclassified_examples": misclassified_examples[:20],
+        "crazing_patches_examples": crazing_patch_examples,
+    }
+
+
+def find_overfitting_epoch(history: Dict[str, List[float]]) -> Optional[int]:
+    best_val_loss = math.inf
+    for epoch_idx, val_loss in enumerate(history["val_loss"]):
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            continue
+        if history["train_loss"][epoch_idx] < history["val_loss"][epoch_idx]:
+            return epoch_idx + 1
+    return None
+
+
+def run_part_a(output_dir: Path, batch_size: int, seed: int) -> Dict[str, object]:
+    set_seed(seed)
+    device = get_device()
+    bundle = load_datasets(augment_train=False, seed=seed)
+    loaders = make_dataloaders(bundle, batch_size=batch_size)
+
+    model = make_cnn_model(use_batchnorm=False, dropout=0.0)
+    optimizer = Adam(model.parameters(), lr=0.001)
+    history = train_model(model, loaders, epochs=15, optimizer=optimizer, device=device)
+
+    plot_curves(
+        {"Train": {"metric": history["train_loss"]}, "Validation": {"metric": history["val_loss"]}},
+        metric_key="metric",
+        output_path=output_dir / "part_a_loss.png",
+        title="Part A: Training vs Validation Loss",
+        ylabel="Loss",
+    )
+    plot_curves(
+        {"Train": {"metric": history["train_accuracy"]}, "Validation": {"metric": history["val_accuracy"]}},
+        metric_key="metric",
+        output_path=output_dir / "part_a_accuracy.png",
+        title="Part A: Training vs Validation Accuracy",
+        ylabel="Accuracy",
+    )
+
+    evaluation = evaluate_model(model, loaders, bundle.class_names, device)
+    export_misclassified_examples(
+        evaluation["crazing_patches_examples"],
+        output_dir / "part_a_crazing_patches_misclassified.png",
+        "Crazing vs Patches Misclassified Examples",
+    )
+    overfitting_epoch = find_overfitting_epoch(history)
+
+    results = {
+        "dataset_summary": summarize_dataset(bundle),
+        "history": history,
+        "evaluation": evaluation,
+        "overfitting_epoch": overfitting_epoch,
+        "notes": {
+            "normalization": (
+                "Normalization keeps pixel intensities on a consistent scale, which improves gradient behavior, "
+                "reduces sensitivity to illumination scale, and usually makes CNN training faster and more stable."
+            ),
+            "crazing_vs_patches": (
+                "Crazing and patches can be confused because both appear as irregular textured grayscale regions, "
+                "and some examples share similar local contrast, streaking, and uneven lighting patterns."
+            ),
+        },
+    }
+    save_json(results, output_dir / "part_a_results.json")
+    return results
+
+
+def run_part_b(output_dir: Path, batch_size: int, seed: int) -> Dict[str, object]:
+    set_seed(seed)
+    device = get_device()
+
+    configs = [
+        ("baseline", False, False, 0.0),
+        ("augmentation", True, False, 0.0),
+        ("augmentation_bn", True, True, 0.0),
+        ("augmentation_bn_dropout", True, True, 0.4),
+    ]
+
+    histories: Dict[str, Dict[str, List[float]]] = {}
+    evaluations: Dict[str, Dict[str, object]] = {}
+
+    for label, augment_train, use_batchnorm, dropout in configs:
+        bundle = load_datasets(augment_train=augment_train, seed=seed)
+        loaders = make_dataloaders(bundle, batch_size=batch_size)
+        model = make_cnn_model(use_batchnorm=use_batchnorm, dropout=dropout)
+        optimizer = Adam(model.parameters(), lr=0.001)
+        history = train_model(model, loaders, epochs=15, optimizer=optimizer, device=device)
+        histories[label] = history
+        evaluations[label] = evaluate_model(model, loaders, bundle.class_names, device)
+
+    plot_curves(
+        {
+            "Baseline": histories["baseline"],
+            "+Augmentation": histories["augmentation"],
+            "+Augmentation+BN+Dropout": histories["augmentation_bn_dropout"],
+        },
+        metric_key="val_accuracy",
+        output_path=output_dir / "part_b_val_accuracy.png",
+        title="Part B: Validation Accuracy Comparison",
+        ylabel="Accuracy",
+    )
+    plot_curves(
+        {
+            "Baseline": histories["baseline"],
+            "+Augmentation": histories["augmentation"],
+            "+Augmentation+BN+Dropout": histories["augmentation_bn_dropout"],
+        },
+        metric_key="val_loss",
+        output_path=output_dir / "part_b_val_loss.png",
+        title="Part B: Validation Loss Comparison",
+        ylabel="Loss",
+    )
+
+    best_config = max(histories.items(), key=lambda item: max(item[1]["val_accuracy"]))[0]
+
+    results = {
+        "histories": histories,
+        "evaluations": evaluations,
+        "best_config": best_config,
+        "notes": {
+            "augmentation_only_train": (
+                "Augmentation should be applied only to the training set so validation and test metrics still measure "
+                "generalization on unchanged unseen data instead of transformed copies."
+            ),
+            "batchnorm_mechanism": (
+                "BatchNorm2d normalizes feature maps within each mini-batch, which reduces internal covariate shift, "
+                "keeps activations in a healthier range, and often makes training steadier."
+            ),
+            "dropout_mechanism": (
+                "During training, dropout randomly masks activations so the classifier cannot over-rely on a small set "
+                "of features. During inference, dropout is disabled and the full network is used."
+            ),
+            "single_best_technique_reflection": (
+                "If only one hardening technique could transfer to a new manufacturing dataset, augmentation is often "
+                "the most broadly useful because it directly simulates viewpoint, position, and lighting variation."
+            ),
+        },
+    }
+    save_json(results, output_dir / "part_b_results.json")
+    return results
+
+
+def grid_search_part_c(
+    output_dir: Path,
+    seed: int,
+    best_part_b_config: str = "augmentation_bn_dropout",
+) -> Dict[str, object]:
+    set_seed(seed)
+    device = get_device()
+    learning_rates = [0.001, 0.01]
+    batch_sizes = [16, 32]
+
+    config_settings = {
+        "baseline": {"augment_train": False, "use_batchnorm": False, "dropout": 0.0},
+        "augmentation": {"augment_train": True, "use_batchnorm": False, "dropout": 0.0},
+        "augmentation_bn": {"augment_train": True, "use_batchnorm": True, "dropout": 0.0},
+        "augmentation_bn_dropout": {"augment_train": True, "use_batchnorm": True, "dropout": 0.4},
+    }
+    settings = config_settings[best_part_b_config]
+
+    rows = []
+    run_histories = []
+    best_row = None
+
+    for lr in learning_rates:
+        for batch_size in batch_sizes:
+            bundle = load_datasets(augment_train=settings["augment_train"], seed=seed)
+            loaders = make_dataloaders(bundle, batch_size=batch_size)
+            model = make_cnn_model(use_batchnorm=settings["use_batchnorm"], dropout=settings["dropout"])
+            optimizer = Adam(model.parameters(), lr=lr)
+            history = train_model(model, loaders, epochs=15, optimizer=optimizer, device=device)
+            evaluation = evaluate_model(model, loaders, bundle.class_names, device)
+            row = {
+                "learning_rate": lr,
+                "batch_size": batch_size,
+                "best_val_accuracy": max(history["val_accuracy"]),
+                "final_val_accuracy": history["val_accuracy"][-1],
+                "test_accuracy": sum(
+                    evaluation["confusion_matrix"][i][i] for i in range(len(bundle.class_names))
+                ) / sum(sum(row_vals) for row_vals in evaluation["confusion_matrix"]),
+            }
+            rows.append(row)
+            run_histories.append({"config": row, "history": history})
+            if best_row is None or (
+                row["best_val_accuracy"],
+                row["final_val_accuracy"],
+                row["test_accuracy"],
+                -row["batch_size"],
+            ) > (
+                best_row["best_val_accuracy"],
+                best_row["final_val_accuracy"],
+                best_row["test_accuracy"],
+                -best_row["batch_size"],
+            ):
+                best_row = row
+
+    table_lines = [
+        "| learning_rate | batch_size | best_val_accuracy | final_val_accuracy | test_accuracy |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for row in rows:
+        table_lines.append(
+            f"| {row['learning_rate']} | {row['batch_size']} | {row['best_val_accuracy']:.4f} | "
+            f"{row['final_val_accuracy']:.4f} | {row['test_accuracy']:.4f} |"
+        )
+
+    bundle = load_datasets(augment_train=settings["augment_train"], seed=seed)
+    loaders = make_dataloaders(bundle, batch_size=best_row["batch_size"])
+
+    best_model = make_cnn_model(use_batchnorm=settings["use_batchnorm"], dropout=settings["dropout"])
+    best_optimizer = Adam(best_model.parameters(), lr=best_row["learning_rate"])
+    best_history = train_model(best_model, loaders, epochs=15, optimizer=best_optimizer, device=device)
+    best_eval = evaluate_model(best_model, loaders, bundle.class_names, device)
+
+    scheduled_model = make_cnn_model(use_batchnorm=settings["use_batchnorm"], dropout=settings["dropout"])
+    scheduled_optimizer = Adam(scheduled_model.parameters(), lr=best_row["learning_rate"])
+    scheduler = StepLR(scheduled_optimizer, step_size=5, gamma=0.5)
+    scheduled_history = train_model(
+        scheduled_model,
+        loaders,
+        epochs=15,
+        optimizer=scheduled_optimizer,
+        scheduler=scheduler,
+        device=device,
+    )
+    scheduled_eval = evaluate_model(scheduled_model, loaders, bundle.class_names, device)
+
+    best_test_accuracy = sum(best_eval["confusion_matrix"][i][i] for i in range(len(bundle.class_names))) / sum(
+        sum(row_vals) for row_vals in best_eval["confusion_matrix"]
+    )
+    scheduled_test_accuracy = sum(
+        scheduled_eval["confusion_matrix"][i][i] for i in range(len(bundle.class_names))
+    ) / sum(sum(row_vals) for row_vals in scheduled_eval["confusion_matrix"])
+
+    save_pickle_checkpoint(
+        {
+            "model_state_dict": scheduled_model.state_dict(),
+            "config": {
+                "learning_rate": best_row["learning_rate"],
+                "batch_size": best_row["batch_size"],
+                "use_batchnorm": settings["use_batchnorm"],
+                "dropout": settings["dropout"],
+                "augment_train": settings["augment_train"],
+            },
+        },
+        output_dir / "defect_cnn_best_steplr.pkl",
+    )
+
+    results = {
+        "selected_part_b_config": best_part_b_config,
+        "grid_search_rows": rows,
+        "grid_search_histories": run_histories,
+        "markdown_table": "\n".join(table_lines),
+        "best_combination": best_row,
+        "best_unscheduled_history": best_history,
+        "best_unscheduled_test_evaluation": best_eval,
+        "best_unscheduled_test_accuracy": best_test_accuracy,
+        "step_lr_history": scheduled_history,
+        "step_lr_test_evaluation": scheduled_eval,
+        "step_lr_test_accuracy": scheduled_test_accuracy,
+    }
+    save_json(results, output_dir / "part_c_results.json")
+    return results
+
+
+def run_optuna_search(output_dir: Path, seed: int, trials: int = 10) -> Dict[str, object]:
+    if optuna is None:
+        raise RuntimeError("Optuna is not installed. Install optuna to run Part C.15.")
+
+    set_seed(seed)
+    device = get_device()
+
+    def objective(trial: optuna.Trial) -> float: # type: ignore
+        lr = trial.suggest_float("lr", 1e-4, 1e-1, log=True)
+        batch_size = trial.suggest_int("batch_size", 8, 64)
+        bundle = load_datasets(augment_train=True, seed=seed)
+        loaders = make_dataloaders(bundle, batch_size=batch_size)
+        model = make_cnn_model(use_batchnorm=True, dropout=0.4)
+        optimizer = Adam(model.parameters(), lr=lr)
+        history = train_model(model, loaders, epochs=10, optimizer=optimizer, device=device)
+        return max(history["val_accuracy"])
+
+    sampler = optuna.samplers.TPESampler(seed=seed)
+    study = optuna.create_study(direction="maximize", sampler=sampler)
+    study.optimize(objective, n_trials=trials)
+
+    results = {
+        "best_params": study.best_params,
+        "best_value": study.best_value,
+        "trials": [
+            {
+                "number": trial.number,
+                "value": trial.value,
+                "params": trial.params,
+            }
+            for trial in study.trials
+        ],
+    }
+    save_json(results, output_dir / "part_c_optuna_results.json")
+    return results
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="NEU surface defect assignment runner")
+    parser.add_argument("--part", choices=["part0", "parta", "partb", "partc", "all", "optuna"], default="all")
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--output-dir", type=Path, default=Path("outputs"))
+    parser.add_argument("--optuna-trials", type=int, default=10)
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    output_dir = args.output_dir
+
+    if args.part in {"part0", "all"}:
+        run_part0(output_dir, batch_size=args.batch_size, seed=args.seed)
+
+    part_b_results = None
+    if args.part in {"parta", "all"}:
+        run_part_a(output_dir, batch_size=args.batch_size, seed=args.seed)
+
+    if args.part in {"partb", "all"}:
+        part_b_results = run_part_b(output_dir, batch_size=args.batch_size, seed=args.seed)
+
+    if args.part in {"partc", "all"}:
+        if part_b_results is None:
+            part_b_path = output_dir / "part_b_results.json"
+            if part_b_path.exists():
+                with part_b_path.open("r", encoding="utf-8") as fh:
+                    part_b_results = json.load(fh)
+            else:
+                part_b_results = {"best_config": "augmentation_bn_dropout"}
+        grid_search_part_c(output_dir, seed=args.seed, best_part_b_config=part_b_results["best_config"])
+
+    if args.part in {"optuna", "all"}:
+        run_optuna_search(output_dir, seed=args.seed, trials=args.optuna_trials)
+
+
+if __name__ == "__main__":
+    main()
